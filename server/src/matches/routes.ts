@@ -15,6 +15,7 @@ import {
   getLatestVoteView,
   getOpenVoteView,
   leaveOnlineMatch,
+  reclaimOnlineSeat,
   startEndVote,
 } from "../live/matchRuntime";
 import { redactSavedStateForClient, redactStateForClient } from "../live/redact";
@@ -73,6 +74,7 @@ function matchSummary(match: {
   seed: number;
   humanName: string;
   endReason: string | null;
+  abandonReason: string | null;
   startedAt: Date;
   endedAt: Date | null;
   status: string;
@@ -110,6 +112,7 @@ function matchSummary(match: {
     seed: publicSeed(match.mode, match.seed),
     humanName: match.humanName,
     endReason: match.endReason,
+    abandonReason: match.abandonReason ?? null,
     startedAt: match.startedAt,
     endedAt: match.endedAt,
     status: match.status,
@@ -216,6 +219,7 @@ matchesRouter.get("/:id/seat", async (req, res) => {
     status: current ? "seated" : "replaced",
     matchId: match.id,
     matchStatus: match.status,
+    abandonReason: match.abandonReason ?? null,
     seat: {
       seatIndex: seat.seatIndex,
       nickname: seat.nickname,
@@ -254,7 +258,7 @@ matchesRouter.get("/:id/state", async (req, res) => {
       (participant) => participant.userId === userId && participant.isHuman && !participant.isAi,
     );
     if (!seat) throw new HttpError(403, "無權存取此對局", "MATCH_FORBIDDEN");
-    await ensureRuntime(match.id);
+    const runtime = await ensureRuntime(match.id);
     const [live, vote] = await Promise.all([getLiveState(match.id), getOpenVoteView(match.id)]);
     res.json({
       ...matchSummary(match),
@@ -262,6 +266,7 @@ matchesRouter.get("/:id/state", async (req, res) => {
       legalActions: getLegalActions(live.state),
       seatIndex: seat.seatIndex,
       vote,
+      idleDeadlineAt: vote ? null : runtime.idleDeadlineAt,
     });
     return;
   }
@@ -490,6 +495,12 @@ matchesRouter.post("/:id/leave", async (req, res) => {
   res.json({ result });
 });
 
+matchesRouter.post("/:id/reclaim", async (req, res) => {
+  const { userId } = requireUser(req);
+  const result = await reclaimOnlineSeat(matchIdParam(req), { userId });
+  res.json(result);
+});
+
 matchesRouter.put("/:id/save", async (req, res) => {
   const identity = requireIdentity(req);
   const match = await loadOwnedMatch(matchIdParam(req), identity);
@@ -570,7 +581,9 @@ export const meRouter = Router();
 meRouter.get("/matches", async (req, res) => {
   const { userId } = requireUser(req);
   const matches = await prisma.match.findMany({
-    where: { participants: { some: { userId } } },
+    where: {
+      participants: { some: { OR: [{ userId }, { replacedFromUserId: userId }] } },
+    },
     orderBy: { startedAt: "desc" },
     take: 30,
     include: { participants: { orderBy: { seatIndex: "asc" } }, save: true, _count: { select: { events: true } } },

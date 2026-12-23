@@ -74,20 +74,32 @@ export async function resetIntegrationDb(): Promise<void> {
   clearAllMatchTimers();
   clearLiveMatches();
   replayCache.clear();
-  await prisma.$executeRawUnsafe(`
-    TRUNCATE TABLE
-      "MatchVoteBallot",
-      "MatchVote",
-      "MatchEvent",
-      "MatchSave",
-      "MatchParticipant",
-      "Match",
-      "UserStats",
-      "AccountProvider",
-      "Session",
-      "User"
-    RESTART IDENTITY CASCADE
-  `);
+  for (let attempt = 0; attempt < 5; attempt++) {
+    try {
+      await prisma.$executeRawUnsafe(`
+        TRUNCATE TABLE
+          "MatchVoteBallot",
+          "MatchVote",
+          "MatchEvent",
+          "MatchSave",
+          "MatchParticipant",
+          "Match",
+          "UserStats",
+          "AccountProvider",
+          "Session",
+          "User"
+        RESTART IDENTITY CASCADE
+      `);
+      return;
+    } catch (err) {
+      const code = err && typeof err === "object" && "code" in err ? err.code : undefined;
+      if ((code === "40P01" || code === "40001") && attempt < 4) {
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        continue;
+      }
+      throw err;
+    }
+  }
 }
 
 export async function guestAgent(nickname: string): Promise<TestAgent> {

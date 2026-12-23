@@ -50,6 +50,7 @@ model Match {
   seed          Int
   humanName     String
   endReason     String?
+  abandonReason String?
   startedAt     DateTime  @default(now())
   endedAt       DateTime?
   status        String    @default("playing")

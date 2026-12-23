@@ -12,7 +12,7 @@ import {
 } from "../api/auth";
 import { ApiError } from "../api/client";
 import { formatApiError } from "../api/errorMessage";
-import { createMatch, getMatch, getMatchSeat, getMatchState } from "../api/matches";
+import { createMatch, getMatch, getMatchSeat, getMatchState, reclaimSeat } from "../api/matches";
 import { createRoom, joinRoom, type RoomSummary } from "../api/rooms";
 import { resetGameSocket } from "../api/socket";
 import type { AuthMe, MatchSummary } from "../api/types";
@@ -41,7 +41,7 @@ export function App() {
   const [booting, setBooting] = useState(true);
   const [play, setPlay] = useState<PlaySession | null>(null);
   const [lobby, setLobby] = useState<LobbyRoom | null>(null);
-  const [resumeNotice, setResumeNotice] = useState<string | null>(null);
+  const [resumeNotice, setResumeNotice] = useState<{ message: string; reclaimMatchId?: string } | null>(null);
 
   const handleAuthChange = useCallback((next: AuthMe) => {
     resetGameSocket();
@@ -147,13 +147,23 @@ export function App() {
           try {
             const seat = await getMatchSeat(id);
             if (seat.status === "replaced") {
-              setResumeNotice(
-                seat.matchStatus === "finished"
-                  ? i18n.t("seatReplacedFinishedNotice")
-                  : seat.matchStatus === "abandoned"
-                    ? i18n.t("seatReplacedAbandonedNotice")
-                    : i18n.t("seatReplacedNotice"),
-              );
+              if (seat.matchStatus === "playing") {
+                setResumeNotice({
+                  message: i18n.t("seatReplacedNoticePlaying"),
+                  reclaimMatchId: id,
+                });
+              } else {
+                setResumeNotice({
+                  message:
+                    seat.matchStatus === "finished"
+                      ? i18n.t("seatReplacedFinishedNotice")
+                      : seat.abandonReason
+                        ? abandonNoticeText(seat.abandonReason)
+                        : i18n.t("seatReplacedAbandonedNotice"),
+                });
+              }
+            } else if (seat.matchStatus === "abandoned") {
+              setResumeNotice({ message: abandonNoticeText(seat.abandonReason) });
             }
           } catch {
             // Not a participant, or the match is gone; just forget the pointer.
@@ -251,6 +261,13 @@ export function App() {
     setLobby(null);
   }, []);
 
+  const reclaimNoticeSeat = useCallback(async () => {
+    if (!resumeNotice?.reclaimMatchId) return;
+    const result = await reclaimSeat(resumeNotice.reclaimMatchId);
+    setResumeNotice(null);
+    enterOnline(result.matchId, result.playerCount, readStoredNickname());
+  }, [enterOnline, resumeNotice]);
+
   if (booting) {
     return <BootScreen />;
   }
@@ -285,8 +302,9 @@ export function App() {
       auth={auth}
       authError={authError}
       bootError={bootError}
-      notice={resumeNotice}
+      notice={resumeNotice?.message ?? null}
       onClearNotice={() => setResumeNotice(null)}
+      onReclaimNotice={resumeNotice?.reclaimMatchId ? reclaimNoticeSeat : undefined}
       onAuthChange={handleAuthChange}
       onStart={(playerCount, difficulty, nickname) => startNew(playerCount, difficulty, nickname)}
       onContinue={continueMatch}
@@ -296,6 +314,12 @@ export function App() {
       onOpenMatch={openOwnedMatch}
     />
   );
+}
+
+function abandonNoticeText(reason: string | null | undefined): string {
+  if (reason === "lastHumanIdle") return i18n.t("seatAbandonedNoticeIdle");
+  if (reason === "lastHumanLeave") return i18n.t("seatAbandonedNoticeLeave");
+  return i18n.t("seatAbandonedNotice");
 }
 
 function BootScreen() {

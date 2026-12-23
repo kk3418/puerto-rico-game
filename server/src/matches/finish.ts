@@ -35,6 +35,37 @@ function scoreFields(score: {
   };
 }
 
+function byScore(a: ScoreBreakdown, b: ScoreBreakdown): number {
+  return b.total - a.total || b.goodsAndGold - a.goodsAndGold;
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * Retry `finishMatch` a few times for transient database failures. Validation
+ * errors (4xx) are returned immediately; gameplay state is never abandoned just
+ * because the final write failed once.
+ */
+export async function finishMatchWithRetry(
+  matchId: string,
+  options: { allowUnfinished?: boolean; endReason?: string } = {},
+  attempts = 3,
+): Promise<FinishResult> {
+  let lastError: unknown;
+  for (let attempt = 0; attempt < attempts; attempt++) {
+    try {
+      return await finishMatch(matchId, options);
+    } catch (err) {
+      lastError = err;
+      if (err instanceof HttpError && err.status < 500) throw err;
+      if (attempt < attempts - 1) await sleep(100 * 2 ** attempt);
+    }
+  }
+  throw lastError;
+}
+
 export async function finishMatch(
   matchId: string,
   options: { allowUnfinished?: boolean; endReason?: string } = {},
@@ -68,7 +99,8 @@ export async function finishMatch(
             total: p.total ?? 0,
             goodsAndGold: p.goodsAndGold ?? 0,
           }),
-        })),
+        }))
+        .sort(byScore),
     };
   }
 

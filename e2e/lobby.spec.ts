@@ -283,6 +283,37 @@ test("a seated host can leave an old lobby and retry creating a room", async ({ 
   await hostContext.close();
 });
 
+test("a host leaving an old lobby from setup keeps the room for the other players", async ({ browser }) => {
+  test.setTimeout(45_000);
+  const hostContext = await browser.newContext();
+  const guestContext = await browser.newContext();
+  const host = await openSetup(hostContext, "e2e-host");
+  const guest = await openSetup(guestContext, "e2e-guest");
+  const room = await createLobby(host, 3);
+  await joinListedRoom(guest, "e2e-host");
+  await expect(guest.getByRole("button", { name: "Leave room" })).toBeVisible();
+
+  const setup = await openSetupPage(hostContext, "e2e-host", false);
+  await setup.getByRole("button", { name: "Create room" }).click();
+  const blocked = setup.getByRole("dialog", { name: "You are still in an online match" });
+  await expect(blocked).toBeVisible();
+  await blocked.getByRole("button", { name: "Leave old room and continue" }).click();
+  await expect(setup.getByRole("heading", { name: "Online lobby" })).toBeVisible();
+
+  // The old room still exists, without the old host, and the guest is now host.
+  await expect(guest.getByRole("button", { name: "Cancel room" })).toBeVisible({ timeout: 5000 });
+  const old = await prisma.match.findUnique({
+    where: { id: room.id },
+    include: { participants: { orderBy: { seatIndex: "asc" } } },
+  });
+  expect(old?.status).toBe("lobby");
+  expect(old?.participants.map((participant) => participant.nickname)).toEqual(["e2e-guest"]);
+  expect(old?.hostSeatIndex).toBe(1);
+
+  await hostContext.close();
+  await guestContext.close();
+});
+
 test("a seated guest can leave an old lobby and retry creating a room", async ({ browser }) => {
   const hostContext = await browser.newContext();
   const guestContext = await browser.newContext();
@@ -350,6 +381,15 @@ test("players can vote to end a live match", async ({ browser }) => {
     timeout: 25_000,
   });
 
+  // On a narrow phone viewport the Leave button must stay fully on screen.
+  await host.setViewportSize({ width: 360, height: 740 });
+  const leaveButton = host.getByRole("button", { name: "Leave", exact: true });
+  const leaveBox = await leaveButton.boundingBox();
+  expect(leaveBox).not.toBeNull();
+  expect(leaveBox!.x).toBeGreaterThanOrEqual(0);
+  expect(leaveBox!.x + leaveBox!.width).toBeLessThanOrEqual(360);
+  await host.setViewportSize({ width: 1280, height: 720 });
+
   await host.getByRole("button", { name: "End match" }).click();
   await host
     .getByRole("dialog", { name: "End this match for everyone?" })
@@ -359,7 +399,30 @@ test("players can vote to end a live match", async ({ browser }) => {
   const guestVote = guest.getByRole("dialog", { name: "End match vote" });
   await expect(host.getByRole("dialog", { name: "End match vote" })).toBeVisible();
   await expect(guestVote).toBeVisible();
+  const vote = await prisma.matchVote.findFirst({
+    where: { matchId: room.id },
+    orderBy: { createdAt: "desc" },
+  });
+  expect(vote).not.toBeNull();
   await guestVote.getByRole("button", { name: "Approve" }).click();
+  // The click must actually register a ballot and pass before the 5s deadline.
+  await expect
+    .poll(
+      async () =>
+        prisma.matchVoteBallot.count({
+          where: { voteId: vote!.id, seatIndex: 1, choice: "approve" },
+        }),
+      { timeout: 2000 },
+    )
+    .toBe(1);
+  await expect
+    .poll(async () => (await prisma.matchVote.findUnique({ where: { id: vote!.id } }))?.result, {
+      timeout: 3000,
+    })
+    .toBe("passed");
+  const resolvedVote = await prisma.matchVote.findUnique({ where: { id: vote!.id } });
+  expect(resolvedVote?.resolvedAt).not.toBeNull();
+  expect(resolvedVote!.resolvedAt!.getTime()).toBeLessThan(resolvedVote!.deadlineAt.getTime() - 1000);
 
   await expect(host.getByRole("heading", { name: /wins/ })).toBeVisible({ timeout: 15_000 });
   await expect(guest.getByRole("heading", { name: /wins/ })).toBeVisible({ timeout: 15_000 });
@@ -426,6 +489,17 @@ test("an idle player is replaced by AI", async ({ browser }) => {
   await expect(host.getByRole("heading", { name: /Choose a role this round/ })).toBeVisible({
     timeout: 25_000,
   });
+  await expect
+    .poll(
+      async () => {
+        const counts = await Promise.all(
+          [host, guest, third].map((page) => page.locator(".turn-timer").count()),
+        );
+        return counts.some((count) => count > 0);
+      },
+      { timeout: 5000 },
+    )
+    .toBe(true);
 
   await expect
     .poll(
@@ -460,6 +534,7 @@ test("an idle player is replaced by AI", async ({ browser }) => {
     await expect(reopened.getByRole("dialog", { name: "Last online match" })).toContainText(
       "taken over by AI",
     );
+    await expect(reopened.getByRole("button", { name: "Take back seat" })).toBeVisible();
     await reopened.close();
   }
 

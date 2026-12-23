@@ -28,6 +28,7 @@ export type LiveStateView = {
   legalActions: Action[];
   eventCount: number;
   vote: VoteView | null;
+  idleDeadlineAt: string | null;
 };
 
 function emitGameError(socket: Socket, err: unknown): void {
@@ -73,7 +74,7 @@ async function seatFor(matchId: string, identity: SessionIdentity) {
   return seat;
 }
 
-async function liveView(matchId: string): Promise<LiveStateView> {
+async function liveView(matchId: string, idleDeadlineAt: string | null): Promise<LiveStateView> {
   const [live, vote] = await Promise.all([getLiveState(matchId), getOpenVoteView(matchId)]);
   return {
     matchId,
@@ -81,6 +82,7 @@ async function liveView(matchId: string): Promise<LiveStateView> {
     legalActions: getLegalActions(live.state),
     eventCount: live.eventCount,
     vote,
+    idleDeadlineAt: vote ? null : idleDeadlineAt,
   };
 }
 
@@ -118,9 +120,10 @@ export function attachGameServer(server: HttpServer): Server {
       try {
         const matchId = payloadMatchId(payload);
         const seat = await seatFor(matchId, identity);
-        await ensureRuntime(matchId);
+        // Join before ensureRuntime so a finalization broadcast is not missed.
         await socket.join(roomName(matchId));
-        const view = await liveView(matchId);
+        const runtime = await ensureRuntime(matchId);
+        const view = await liveView(matchId, runtime.idleDeadlineAt);
         socket.emit("game:state", { ...view, seatIndex: seat.seatIndex });
       } catch (err) {
         emitGameError(socket, err);
@@ -136,21 +139,36 @@ export function attachGameServer(server: HttpServer): Server {
         }
         const result = await applyLiveAction({ matchId, identity, action });
         await socket.join(roomName(matchId));
+        if (result.gameOver) {
+          broadcastMatchState(matchId, {
+            state: redactStateForClient(result.state),
+            legalActions: result.legalActions,
+            eventCount: result.eventCount,
+            vote: null,
+            idleDeadlineAt: null,
+          });
+          if (result.finish) {
+            broadcastMatchOver(matchId, {
+              matchId,
+              status: "finished",
+              scores: result.finish.scores,
+              endReason: result.finish.endReason,
+            });
+          }
+          await ensureRuntime(matchId, { aiDelayMs: result.aiDelayMs });
+          return;
+        }
+        const runtime = await ensureRuntime(matchId, {
+          aiDelayMs: result.aiDelayMs,
+          resetIdle: true,
+        });
         broadcastMatchState(matchId, {
           state: redactStateForClient(result.state),
           legalActions: result.legalActions,
           eventCount: result.eventCount,
           vote: null,
+          idleDeadlineAt: runtime.idleDeadlineAt,
         });
-        if (result.finish) {
-          broadcastMatchOver(matchId, {
-            matchId,
-            status: "finished",
-            scores: result.finish.scores,
-            endReason: result.finish.endReason,
-          });
-        }
-        await ensureRuntime(matchId, { aiDelayMs: result.aiDelayMs });
       } catch (err) {
         emitGameError(socket, err);
       }

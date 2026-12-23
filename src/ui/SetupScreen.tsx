@@ -4,7 +4,7 @@ import { readStoredNickname } from "../api/auth";
 import { ApiError } from "../api/client";
 import { formatApiError } from "../api/errorMessage";
 import { leaveMatch } from "../api/matches";
-import { cancelRoom, leaveRoom, listRooms, type RoomListItem } from "../api/rooms";
+import { leaveRoom, listRooms, type RoomListItem } from "../api/rooms";
 import type { AuthMe, MatchSummary } from "../api/types";
 import type { Difficulty, PlayerCount } from "../engine/types";
 import { AuthBar } from "./AuthBar";
@@ -17,7 +17,6 @@ type SetupTab = "online" | "solo";
 type BlockedMatch = {
   matchId: string;
   status: "lobby" | "playing";
-  isHost: boolean;
   retry: () => Promise<void>;
 };
 
@@ -27,6 +26,7 @@ export function SetupScreen({
   bootError,
   notice,
   onClearNotice,
+  onReclaimNotice,
   onAuthChange,
   onStart,
   onContinue,
@@ -40,6 +40,7 @@ export function SetupScreen({
   bootError: string | null;
   notice: string | null;
   onClearNotice: () => void;
+  onReclaimNotice?: () => Promise<void>;
   onAuthChange: (next: AuthMe) => void;
   onStart: (playerCount: PlayerCount, difficulty: Difficulty, nickname: string) => Promise<void>;
   onContinue: (match: MatchSummary) => Promise<void>;
@@ -74,7 +75,6 @@ export function SetupScreen({
         setBlocked({
           matchId: String(err.params.matchId),
           status: err.params.status === "playing" ? "playing" : "lobby",
-          isHost: err.params.isHost === 1 || err.params.isHost === "1",
           retry: task,
         });
         return;
@@ -90,18 +90,8 @@ export function SetupScreen({
       await leaveMatch(current.matchId);
       return;
     }
-    if (current.isHost) {
-      try {
-        await cancelRoom(current.matchId);
-        return;
-      } catch (err) {
-        if (err instanceof ApiError && err.code === "ROOM_NOT_LOBBY") {
-          await leaveMatch(current.matchId);
-          return;
-        }
-        if (!(err instanceof ApiError && err.code === "ROOM_NOT_HOST")) throw err;
-      }
-    }
+    // A lobby host leaves their seat like anyone else; the room stays open for
+    // the remaining players with the host role handed to the next seat.
     try {
       await leaveRoom(current.matchId);
     } catch (err) {
@@ -224,18 +214,31 @@ export function SetupScreen({
           </button>
         </div>
 
-        {error && <p className="error">{error}</p>}
+        {error && !notice && <p className="error">{error}</p>}
 
         {notice && (
           <Dialog
             title={t("resumeNoticeTitle")}
             actions={
-              <button type="button" className="text-btn" onClick={onClearNotice}>
-                {t("close")}
-              </button>
+              <>
+                {onReclaimNotice && (
+                  <button
+                    type="button"
+                    className="text-btn"
+                    disabled={busy}
+                    onClick={() => void run(onReclaimNotice)}
+                  >
+                    {t("reclaimSeat")}
+                  </button>
+                )}
+                <button type="button" className="text-btn" onClick={onClearNotice}>
+                  {t("close")}
+                </button>
+              </>
             }
           >
             <p>{notice}</p>
+            {error && <p className="error">{error}</p>}
           </Dialog>
         )}
 

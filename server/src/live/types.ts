@@ -38,7 +38,7 @@ export type MatchOverPayload =
       }>;
       endReason: string | null;
     }
-  | { matchId: string; status: "abandoned" };
+  | { matchId: string; status: "abandoned"; abandonReason?: string | null };
 
 export type SeatReplacedPayload = {
   matchId: string;

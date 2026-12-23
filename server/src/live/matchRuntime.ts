@@ -4,7 +4,7 @@ import { HeuristicAgent } from "../../../src/agents/heuristic";
 import { prisma } from "../db";
 import { HttpError } from "../errors";
 import type { SessionIdentity } from "../identity";
-import { finishMatch } from "../matches/finish";
+import { finishMatchWithRetry } from "../matches/finish";
 import {
   broadcastMatchOver,
   broadcastMatchState,
@@ -16,6 +16,7 @@ import {
   dropLiveMatch,
   getLiveState,
   markLiveSeatAi,
+  markLiveSeatHuman,
   withMatchLock,
 } from "./liveMatches";
 import { redactStateForClient } from "./redact";
@@ -25,23 +26,39 @@ import type { VoteChoice, VoteResult, VoteStatus, VoteView } from "./types";
 type MatchWithParticipants = Match & { participants: MatchParticipant[] };
 type VoteWithBallots = MatchVote & { ballots: MatchVoteBallot[] };
 
-type IdleTimer = {
+type TurnClock = {
   seatIndex: number;
   phaseType: string;
-  deadline: number;
+  idleDeadline: number;
+  phaseDeadline: number;
+};
+
+type IdleTimer = {
   timer: ReturnType<typeof setTimeout>;
+  deadline: number;
+  clock: TurnClock;
 };
 
 type PausedIdle = {
   seatIndex: number;
   phaseType: string;
-  remainingMs: number;
+  idleRemainingMs: number;
+  phaseRemainingMs: number;
 };
 
+type AiTimer = {
+  seatIndex: number;
+  timer: ReturnType<typeof setTimeout>;
+};
+
+const turnClocks = new Map<string, TurnClock>();
 const idleTimers = new Map<string, IdleTimer>();
 const pausedIdle = new Map<string, PausedIdle>();
-const aiTimers = new Map<string, ReturnType<typeof setTimeout>>();
+const aiTimers = new Map<string, AiTimer>();
 const voteTimers = new Map<string, ReturnType<typeof setTimeout>>();
+const runtimeRetryTimers = new Map<string, ReturnType<typeof setTimeout>>();
+const voteRetryAt = new Map<string, number>();
+let reconcileRetryTimer: ReturnType<typeof setTimeout> | null = null;
 
 function envMs(name: string, fallback: number): number {
   const raw = process.env[name];
@@ -54,8 +71,16 @@ export function idleTurnMs(): number {
   return envMs("ONLINE_IDLE_MS", 90_000);
 }
 
+export function turnMaxMs(): number {
+  return envMs("ONLINE_TURN_MAX_MS", 300_000);
+}
+
 export function voteDurationMs(): number {
   return envMs("ONLINE_VOTE_MS", 60_000);
+}
+
+function runtimeRetryMs(): number {
+  return envMs("ONLINE_RETRY_MS", 2000);
 }
 
 function loadMatch(matchId: string): Promise<MatchWithParticipants | null> {
@@ -76,7 +101,7 @@ function voteResult(vote: MatchVote): VoteResult | null {
 function toVoteView(vote: VoteWithBallots, match: MatchWithParticipants): VoteView {
   const eligibleSeats = humanSeatIndexes(match);
   const ballots = vote.ballots
-    .filter((ballot) => eligibleSeats.includes(ballot.seatIndex))
+    .filter((ballot) => eligibleSeats.includes(ballot.seatIndex) || ballot.choice === "oppose")
     .map((ballot) => ({ seatIndex: ballot.seatIndex, choice: ballot.choice as VoteChoice }))
     .sort((a, b) => a.seatIndex - b.seatIndex);
   const result = voteResult(vote);
@@ -92,7 +117,7 @@ function toVoteView(vote: VoteWithBallots, match: MatchWithParticipants): VoteVi
     result,
     eligibleSeats,
     ballots,
-    approve: ballots.filter((ballot) => ballot.choice === "approve").length,
+    approve: ballots.filter((ballot) => ballot.choice === "approve" && eligibleSeats.includes(ballot.seatIndex)).length,
     oppose: ballots.filter((ballot) => ballot.choice === "oppose").length,
   };
 }
@@ -125,15 +150,16 @@ export async function getLatestVoteView(matchId: string): Promise<VoteView | nul
 }
 
 export async function broadcastCurrentState(matchId: string): Promise<void> {
-  const match = await loadMatch(matchId);
-  if (!match || match.mode !== "online" || match.status !== "playing") return;
   try {
+    const match = await loadMatch(matchId);
+    if (!match || match.mode !== "online" || match.status !== "playing") return;
     const [live, vote] = await Promise.all([getLiveState(matchId), getOpenVoteView(matchId)]);
     broadcastMatchState(matchId, {
       state: redactStateForClient(live.state),
       legalActions: getLegalActions(live.state),
       eventCount: live.eventCount,
       vote,
+      idleDeadlineAt: vote ? null : currentIdleDeadline(matchId),
     });
   } catch (err) {
     console.error(`Could not broadcast match state for ${matchId}`, err);
@@ -174,7 +200,7 @@ export async function startEndVote(matchId: string, identity: SessionIdentity): 
       }
     }
     if (humanSeatIndexes(match).length < 2) {
-      await abandonMatchLocked(matchId);
+      await abandonMatchLocked(matchId, "notEnoughPlayers");
       throw new HttpError(409, "對局已無足夠玩家", "MATCH_ABANDONED");
     }
 
@@ -209,54 +235,63 @@ export async function castEndVote(
   if (!identity.userId) {
     throw new HttpError(401, "請先登入", "LOGIN_REQUIRED");
   }
-  const view = await withMatchLock(matchId, async () => {
-    const match = await loadMatch(matchId);
-    if (!match || match.mode !== "online") {
-      throw new HttpError(404, "找不到對局", "MATCH_NOT_FOUND");
-    }
-    if (match.status !== "playing") {
-      throw new HttpError(409, "對局已結束，無法投票", "MATCH_NOT_PLAYING");
-    }
-    const seat = match.participants.find((participant) => participant.userId === identity.userId);
-    if (!seat || !seat.isHuman || seat.isAi) {
-      throw new HttpError(403, "無權存取此對局", "MATCH_FORBIDDEN");
-    }
-    const vote = await loadOpenVote(matchId);
-    if (!vote) {
-      throw new HttpError(409, "目前沒有進行中的投票", "VOTE_NOT_OPEN");
-    }
-    if (vote.deadlineAt.getTime() <= Date.now()) {
-      await resolveVoteLocked(matchId, vote, match);
-      throw new HttpError(409, "投票已結束", "VOTE_NOT_OPEN");
-    }
+  const outcome: { failed: VoteView | null } = { failed: null };
+  try {
+    return await withMatchLock(matchId, async () => {
+      const match = await loadMatch(matchId);
+      if (!match || match.mode !== "online") {
+        throw new HttpError(404, "找不到對局", "MATCH_NOT_FOUND");
+      }
+      if (match.status !== "playing") {
+        throw new HttpError(409, "對局已結束，無法投票", "MATCH_NOT_PLAYING");
+      }
+      const seat = match.participants.find((participant) => participant.userId === identity.userId);
+      if (!seat || !seat.isHuman || seat.isAi) {
+        throw new HttpError(403, "無權存取此對局", "MATCH_FORBIDDEN");
+      }
+      const vote = await loadOpenVote(matchId);
+      if (!vote) {
+        throw new HttpError(409, "目前沒有進行中的投票", "VOTE_NOT_OPEN");
+      }
+      if (vote.deadlineAt.getTime() <= Date.now()) {
+        const resolved = await resolveVoteLocked(matchId, vote, match);
+        if (resolved?.status === "failed") outcome.failed = resolved;
+        throw new HttpError(409, "投票已結束", "VOTE_NOT_OPEN");
+      }
 
-    await prisma.matchVoteBallot.upsert({
-      where: { voteId_seatIndex: { voteId: vote.id, seatIndex: seat.seatIndex } },
-      create: { voteId: vote.id, seatIndex: seat.seatIndex, choice },
-      update: { choice },
-    });
-    const updated = await prisma.matchVote.findUnique({
-      where: { id: vote.id },
-      include: { ballots: true },
-    });
-    if (!updated) {
-      throw new HttpError(409, "投票已結束", "VOTE_NOT_OPEN");
-    }
-    const next = toVoteView(updated, match);
-    broadcastVote(matchId, next);
+      await prisma.matchVoteBallot.upsert({
+        where: { voteId_seatIndex: { voteId: vote.id, seatIndex: seat.seatIndex } },
+        create: { voteId: vote.id, seatIndex: seat.seatIndex, choice },
+        update: { choice },
+      });
+      const updated = await prisma.matchVote.findUnique({
+        where: { id: vote.id },
+        include: { ballots: true },
+      });
+      if (!updated) {
+        throw new HttpError(409, "投票已結束", "VOTE_NOT_OPEN");
+      }
+      const next = toVoteView(updated, match);
+      broadcastVote(matchId, next);
 
-    const eligible = humanSeatIndexes(match);
-    const voted = new Set(
-      updated.ballots.filter((ballot) => eligible.includes(ballot.seatIndex)).map((ballot) => ballot.seatIndex),
-    );
-    if (eligible.length > 0 && eligible.every((seatIndex) => voted.has(seatIndex))) {
-      const resolved = await resolveVoteLocked(matchId, updated, match);
-      return resolved ?? next;
-    }
-    return next;
-  });
-  await ensureRuntime(matchId);
-  return view;
+      const eligible = humanSeatIndexes(match);
+      const voted = new Set(
+        updated.ballots.filter((ballot) => eligible.includes(ballot.seatIndex)).map((ballot) => ballot.seatIndex),
+      );
+      const hasOppose = updated.ballots.some((ballot) => ballot.choice === "oppose");
+      if (hasOppose || (eligible.length > 0 && eligible.every((seatIndex) => voted.has(seatIndex)))) {
+        const resolved = await resolveVoteLocked(matchId, updated, match);
+        if (resolved) {
+          if (resolved.status === "failed") outcome.failed = resolved;
+          return resolved;
+        }
+      }
+      return next;
+    });
+  } finally {
+    await ensureRuntime(matchId);
+    if (outcome.failed) await broadcastCurrentState(matchId);
+  }
 }
 
 async function resolveVoteLocked(
@@ -279,59 +314,70 @@ async function resolveVoteLocked(
       where: { id: vote.id },
       data: { resolvedAt: new Date(), resolvedAtEventCount: eventCount, result: "abandoned" },
     });
+    voteRetryAt.delete(matchId);
     const view = toVoteView({ ...resolved, ballots: vote.ballots }, match);
     broadcastVote(matchId, view);
     return view;
   }
 
   const eligible = humanSeatIndexes(match);
-  const valid = vote.ballots.filter((ballot) => eligible.includes(ballot.seatIndex));
-  const opposers = valid.filter((ballot) => ballot.choice === "oppose");
-  const result: VoteResult = valid.length === 0 ? "abandoned" : opposers.length > 0 ? "failed" : "passed";
-  const resolved = await prisma.matchVote.update({
-    where: { id: vote.id },
-    data: { resolvedAt: new Date(), resolvedAtEventCount: eventCount, result },
-  });
-  const view = toVoteView({ ...resolved, ballots: vote.ballots }, match);
+  const initiatorStillHuman = eligible.includes(vote.initiatedBySeat);
+  const opposers = vote.ballots.filter((ballot) => ballot.choice === "oppose");
+  const approves = vote.ballots.filter(
+    (ballot) => ballot.choice === "approve" && eligible.includes(ballot.seatIndex),
+  );
+  const result: VoteResult =
+    !initiatorStillHuman || opposers.length > 0 || approves.length === 0 ? "failed" : "passed";
 
   if (result === "failed") {
+    const resolved = await prisma.matchVote.update({
+      where: { id: vote.id },
+      data: { resolvedAt: new Date(), resolvedAtEventCount: eventCount, result },
+    });
+    voteRetryAt.delete(matchId);
+    const view = toVoteView({ ...resolved, ballots: vote.ballots }, match);
     broadcastVote(matchId, view);
-    return view;
-  }
-  if (result === "abandoned") {
-    broadcastVote(matchId, view);
-    await abandonMatchLocked(matchId);
     return view;
   }
 
+  // A passed vote scores the current position. Keep the vote open until the
+  // final write succeeds so a transient database error retries instead of
+  // abandoning the match.
+  let finished;
   try {
-    const finished = await finishMatch(matchId, { allowUnfinished: true, endReason: "endedByVote" });
-    broadcastVote(matchId, view);
-    dropLiveMatch(matchId);
-    clearMatchTimers(matchId);
-    broadcastMatchOver(matchId, {
-      matchId,
-      status: "finished",
-      scores: finished.scores,
-      endReason: finished.endReason,
-    });
-    return view;
+    finished = await finishMatchWithRetry(matchId, { allowUnfinished: true, endReason: "endedByVote" });
   } catch (err) {
     console.error(`End vote could not finish match ${matchId}`, err);
-    const abandoned = await prisma.matchVote.update({
-      where: { id: vote.id },
-      data: { resolvedAtEventCount: eventCount, result: "abandoned" },
-    });
-    broadcastVote(matchId, toVoteView({ ...abandoned, ballots: vote.ballots }, match));
-    await abandonMatchLocked(matchId);
+    voteRetryAt.set(matchId, Date.now() + runtimeRetryMs());
     return null;
   }
+  voteRetryAt.delete(matchId);
+  let resolvedVote: MatchVote = { ...vote, resolvedAt: new Date(), resolvedAtEventCount: eventCount, result: "passed" };
+  try {
+    resolvedVote = await prisma.matchVote.update({
+      where: { id: vote.id },
+      data: { resolvedAt: new Date(), resolvedAtEventCount: eventCount, result: "passed" },
+    });
+  } catch (err) {
+    console.error(`Could not mark end vote passed for ${matchId}`, err);
+  }
+  const view = toVoteView({ ...resolvedVote, ballots: vote.ballots }, match);
+  broadcastVote(matchId, view);
+  dropLiveMatch(matchId);
+  clearMatchTimers(matchId);
+  broadcastMatchOver(matchId, {
+    matchId,
+    status: "finished",
+    scores: finished.scores,
+    endReason: finished.endReason,
+  });
+  return view;
 }
 
-async function abandonMatchLocked(matchId: string): Promise<void> {
+async function abandonMatchLocked(matchId: string, abandonReason: string): Promise<void> {
   const changed = await prisma.match.updateMany({
     where: { id: matchId, status: "playing" },
-    data: { status: "abandoned", endedAt: new Date(), verified: false },
+    data: { status: "abandoned", endedAt: new Date(), verified: false, abandonReason },
   });
   if (changed.count === 0) return;
   await prisma.matchVote.updateMany({
@@ -340,7 +386,7 @@ async function abandonMatchLocked(matchId: string): Promise<void> {
   });
   dropLiveMatch(matchId);
   clearMatchTimers(matchId);
-  broadcastMatchOver(matchId, { matchId, status: "abandoned" });
+  broadcastMatchOver(matchId, { matchId, status: "abandoned", abandonReason });
 }
 
 export type LeaveResult = "ai" | "abandoned" | "ignored";
@@ -364,6 +410,7 @@ export async function leaveOnlineMatch(matchId: string, identity: SessionIdentit
     return releaseSeatToAiLocked(matchId, seat.seatIndex, "leave");
   });
   await ensureRuntime(matchId);
+  if (result === "ai") await broadcastCurrentState(matchId);
   return result;
 }
 
@@ -378,9 +425,12 @@ async function releaseSeatToAiLocked(
   if (!seat || !seat.isHuman || seat.isAi) return "ignored";
 
   if (humanSeatIndexes(match).length <= 2) {
-    await abandonMatchLocked(matchId);
+    await abandonMatchLocked(matchId, reason === "idle" ? "lastHumanIdle" : "lastHumanLeft");
     return "abandoned";
   }
+
+  const openBefore = await loadOpenVote(matchId);
+  const leavingBallot = openBefore?.ballots.find((ballot) => ballot.seatIndex === seatIndex);
 
   await prisma.matchParticipant.update({
     where: { id: seat.id },
@@ -393,67 +443,173 @@ async function releaseSeatToAiLocked(
       replacedFromUserId: seat.userId,
     },
   });
-  await prisma.matchVoteBallot.deleteMany({
-    where: { seatIndex, vote: { matchId, resolvedAt: null } },
-  });
+  if (openBefore) {
+    if (leavingBallot?.choice === "oppose") {
+      // An opposing vote keeps its veto even if that player leaves the seat.
+    } else {
+      await prisma.matchVoteBallot.deleteMany({
+        where: { seatIndex, vote: { matchId, resolvedAt: null } },
+      });
+    }
+  }
   await markLiveSeatAi(matchId, seatIndex);
   broadcastSeatReplaced(matchId, { matchId, seatIndex, replacedByAi: true, reason });
 
-  const open = await loadOpenVote(matchId);
-  if (open) {
+  if (openBefore) {
     const updatedMatch = (await loadMatch(matchId)) ?? match;
-    const eligible = humanSeatIndexes(updatedMatch);
-    const valid = open.ballots.filter((ballot) => eligible.includes(ballot.seatIndex));
-    const allVoted =
-      eligible.length > 0 && eligible.every((index) => valid.some((ballot) => ballot.seatIndex === index));
-    if (valid.length === 0 || allVoted) {
-      await resolveVoteLocked(matchId, open, updatedMatch);
-    } else {
-      broadcastVote(matchId, toVoteView(open, updatedMatch));
+    const open = await loadOpenVote(matchId);
+    if (open) {
+      const eligible = humanSeatIndexes(updatedMatch);
+      const valid = open.ballots.filter((ballot) => eligible.includes(ballot.seatIndex));
+      const allVoted =
+        eligible.length > 0 && eligible.every((index) => valid.some((ballot) => ballot.seatIndex === index));
+      const initiatorLeft = open.initiatedBySeat === seatIndex;
+      const opposes = open.ballots.some((ballot) => ballot.choice === "oppose");
+      if (initiatorLeft || opposes || valid.length === 0 || allVoted) {
+        await resolveVoteLocked(matchId, open, updatedMatch);
+      } else {
+        broadcastVote(matchId, toVoteView(open, updatedMatch));
+      }
     }
   }
 
   const current = await prisma.match.findUnique({ where: { id: matchId }, select: { status: true } });
-  if (current?.status === "playing") {
-    await broadcastCurrentState(matchId);
-    return "ai";
-  }
+  if (current?.status === "playing") return "ai";
   return current?.status === "abandoned" ? "abandoned" : "ignored";
+}
+
+export async function reclaimOnlineSeat(
+  matchId: string,
+  identity: SessionIdentity,
+): Promise<{ matchId: string; seatIndex: number; playerCount: number }> {
+  if (!identity.userId) {
+    throw new HttpError(401, "請先登入", "LOGIN_REQUIRED");
+  }
+  const userId = identity.userId;
+  const result = await withMatchLock(matchId, async () => {
+    const match = await loadMatch(matchId);
+    if (!match || match.mode !== "online") {
+      throw new HttpError(404, "找不到對局", "MATCH_NOT_FOUND");
+    }
+    if (match.status !== "playing") {
+      throw new HttpError(409, "對局已結束，無法拿回座位", "MATCH_NOT_PLAYING");
+    }
+    const seat = match.participants.find(
+      (participant) =>
+        participant.replacedFromUserId === userId &&
+        participant.isAi &&
+        !participant.isHuman &&
+        participant.userId === null,
+    );
+    if (!seat) {
+      throw new HttpError(409, "這個座位目前無法拿回", "SEAT_NOT_RECLAIMABLE");
+    }
+    const elsewhere = await prisma.matchParticipant.findFirst({
+      where: {
+        userId,
+        matchId: { not: matchId },
+        match: { mode: "online", status: { in: ["lobby", "playing"] } },
+      },
+      select: { matchId: true },
+    });
+    if (elsewhere) {
+      throw new HttpError(409, "你已在其他線上房間或對局中", "ROOM_ALREADY_IN_MATCH");
+    }
+    await prisma.matchParticipant.update({
+      where: { id: seat.id },
+      data: {
+        isHuman: true,
+        isAi: false,
+        userId,
+        guestId: null,
+        replacedByAiAt: null,
+        replacedFromUserId: null,
+      },
+    });
+    await markLiveSeatHuman(matchId, seat.seatIndex);
+    return { matchId, seatIndex: seat.seatIndex, playerCount: match.playerCount };
+  });
+  await ensureRuntime(matchId);
+  await broadcastCurrentState(matchId);
+  return result;
 }
 
 export async function ensureRuntime(
   matchId: string,
-  options: { aiDelayMs?: number } = {},
-): Promise<void> {
-  let match: MatchWithParticipants | null;
+  options: { aiDelayMs?: number; resetIdle?: boolean } = {},
+): Promise<{ idleDeadlineAt: string | null }> {
   try {
-    match = await loadMatch(matchId);
-  } catch {
-    return;
+    const match = await loadMatch(matchId);
+    if (!match || match.mode !== "online" || match.status !== "playing") {
+      clearMatchTimers(matchId);
+      return { idleDeadlineAt: null };
+    }
+    const open = await loadOpenVote(matchId);
+    if (open) {
+      pauseIdleTimer(matchId);
+      clearAiTimer(matchId);
+      clearRuntimeRetry(matchId);
+      scheduleVoteExpiry(matchId, open.id, open.deadlineAt);
+      return { idleDeadlineAt: null };
+    }
+    const live = await getLiveState(matchId);
+    if (live.state.gameOver) {
+      clearIdleTimer(matchId);
+      clearAiTimer(matchId);
+      try {
+        const finished = await finishMatchWithRetry(matchId);
+        broadcastMatchOver(matchId, {
+          matchId,
+          status: "finished",
+          scores: finished.scores,
+          endReason: finished.endReason,
+        });
+        dropLiveMatch(matchId);
+        clearMatchTimers(matchId);
+        return { idleDeadlineAt: null };
+      } catch (err) {
+        console.error(`Could not finalize finished online match ${matchId}`, err);
+        scheduleRuntimeRetry(matchId);
+        return { idleDeadlineAt: null };
+      }
+    }
+    armTimersForState(matchId, match, live.state, options.resetIdle ?? false, options.aiDelayMs);
+    clearRuntimeRetry(matchId);
+    return { idleDeadlineAt: currentIdleDeadline(matchId) };
+  } catch (err) {
+    if (err instanceof HttpError && err.code === "MATCH_NOT_FOUND") {
+      clearMatchTimers(matchId);
+      return { idleDeadlineAt: null };
+    }
+    console.error(`Could not restore online match runtime ${matchId}`, err);
+    scheduleRuntimeRetry(matchId);
+    return { idleDeadlineAt: null };
   }
-  if (!match || match.mode !== "online" || match.status !== "playing") {
-    clearMatchTimers(matchId);
-    return;
-  }
-  let open: VoteWithBallots | null;
-  try {
-    open = await loadOpenVote(matchId);
-  } catch {
-    return;
-  }
-  if (open) {
-    pauseIdleTimer(matchId);
-    clearAiTimer(matchId);
-    scheduleVoteExpiry(matchId, open.id, open.deadlineAt);
-    return;
-  }
-  let live: { state: GameState; eventCount: number };
-  try {
-    live = await getLiveState(matchId);
-  } catch {
-    return;
-  }
-  armTimersForState(matchId, match, live.state, false, options.aiDelayMs);
+}
+
+function scheduleRuntimeRetry(matchId: string): void {
+  if (runtimeRetryTimers.has(matchId)) return;
+  const timer = setTimeout(() => {
+    runtimeRetryTimers.delete(matchId);
+    void ensureRuntime(matchId);
+  }, runtimeRetryMs());
+  timer.unref?.();
+  runtimeRetryTimers.set(matchId, timer);
+}
+
+function clearRuntimeRetry(matchId: string): void {
+  const existing = runtimeRetryTimers.get(matchId);
+  if (existing) clearTimeout(existing);
+  runtimeRetryTimers.delete(matchId);
+}
+
+function scheduleReconcileRetry(): void {
+  if (reconcileRetryTimer) return;
+  reconcileRetryTimer = setTimeout(() => {
+    reconcileRetryTimer = null;
+    void reconcileOnlineMatches();
+  }, runtimeRetryMs());
+  reconcileRetryTimer.unref?.();
 }
 
 /**
@@ -462,16 +618,23 @@ export async function ensureRuntime(
  * their deadlines are intentionally not persisted.
  */
 export async function reconcileOnlineMatches(): Promise<void> {
-  const matches = await prisma.match.findMany({
-    where: { mode: "online", status: "playing" },
-    select: { id: true },
-  });
+  if (reconcileRetryTimer) {
+    clearTimeout(reconcileRetryTimer);
+    reconcileRetryTimer = null;
+  }
+  let matches: Array<{ id: string }>;
+  try {
+    matches = await prisma.match.findMany({
+      where: { mode: "online", status: "playing" },
+      select: { id: true },
+    });
+  } catch (err) {
+    console.error("Could not list online matches to reconcile", err);
+    scheduleReconcileRetry();
+    return;
+  }
   for (const match of matches) {
-    try {
-      await ensureRuntime(match.id);
-    } catch (err) {
-      console.error(`Could not restore online match ${match.id}`, err);
-    }
+    await ensureRuntime(match.id);
   }
 }
 
@@ -491,7 +654,6 @@ function armTimersForState(
   const participant = match.participants.find((item) => item.seatIndex === actor);
   if (!participant || !participant.isHuman || participant.isAi) {
     clearIdleTimer(matchId);
-    pausedIdle.delete(matchId);
     scheduleAiTurn(matchId, actor, aiDelayMs);
     return;
   }
@@ -500,44 +662,85 @@ function armTimersForState(
 }
 
 function armIdleTimer(matchId: string, seatIndex: number, phaseType: string, reset: boolean): void {
-  const existing = idleTimers.get(matchId);
-  if (existing && existing.seatIndex === seatIndex && existing.phaseType === phaseType && !reset) return;
-  clearIdleTimer(matchId);
+  const now = Date.now();
+  const current = turnClocks.get(matchId);
   const paused = pausedIdle.get(matchId);
-  let ms = idleTurnMs();
-  if (paused && paused.seatIndex === seatIndex && paused.phaseType === phaseType) {
-    ms = Math.max(0, paused.remainingMs);
+  let clock: TurnClock;
+
+  if (current && current.seatIndex === seatIndex && current.phaseType === phaseType) {
+    clock = current;
+    if (reset) clock.idleDeadline = now + idleTurnMs();
+  } else if (paused && paused.seatIndex === seatIndex && paused.phaseType === phaseType) {
     pausedIdle.delete(matchId);
+    clock = {
+      seatIndex,
+      phaseType,
+      idleDeadline: now + (reset ? idleTurnMs() : paused.idleRemainingMs),
+      phaseDeadline: now + paused.phaseRemainingMs,
+    };
+    turnClocks.set(matchId, clock);
+  } else {
+    if (paused) pausedIdle.delete(matchId);
+    clock = {
+      seatIndex,
+      phaseType,
+      idleDeadline: now + idleTurnMs(),
+      phaseDeadline: now + turnMaxMs(),
+    };
+    turnClocks.set(matchId, clock);
   }
-  const deadline = Date.now() + ms;
+
+  const effective = Math.min(clock.idleDeadline, clock.phaseDeadline);
+  const existing = idleTimers.get(matchId);
+  if (existing && existing.clock === clock && existing.deadline === effective) return;
+  if (existing) clearTimeout(existing.timer);
+
   const timer = setTimeout(() => {
+    const entry = idleTimers.get(matchId);
+    if (entry?.timer === timer) idleTimers.delete(matchId);
     void handleIdleTimeout(matchId, seatIndex);
-  }, ms);
+  }, Math.max(0, effective - now));
   timer.unref?.();
-  idleTimers.set(matchId, { seatIndex, phaseType, deadline, timer });
+  idleTimers.set(matchId, { timer, deadline: effective, clock });
+}
+
+function currentIdleDeadline(matchId: string): string | null {
+  const clock = turnClocks.get(matchId);
+  if (!clock) return null;
+  return new Date(Math.min(clock.idleDeadline, clock.phaseDeadline)).toISOString();
+}
+
+export function currentIdleDeadlineAt(matchId: string): string | null {
+  return currentIdleDeadline(matchId);
 }
 
 function pauseIdleTimer(matchId: string): void {
+  const clock = turnClocks.get(matchId);
+  if (!clock) return;
+  const now = Date.now();
   const existing = idleTimers.get(matchId);
-  if (!existing) return;
-  clearTimeout(existing.timer);
+  if (existing) clearTimeout(existing.timer);
   idleTimers.delete(matchId);
   pausedIdle.set(matchId, {
-    seatIndex: existing.seatIndex,
-    phaseType: existing.phaseType,
-    remainingMs: Math.max(0, existing.deadline - Date.now()),
+    seatIndex: clock.seatIndex,
+    phaseType: clock.phaseType,
+    idleRemainingMs: Math.max(0, clock.idleDeadline - now),
+    phaseRemainingMs: Math.max(0, clock.phaseDeadline - now),
   });
+  turnClocks.delete(matchId);
 }
 
 function clearIdleTimer(matchId: string): void {
   const existing = idleTimers.get(matchId);
   if (existing) clearTimeout(existing.timer);
   idleTimers.delete(matchId);
+  turnClocks.delete(matchId);
+  pausedIdle.delete(matchId);
 }
 
 function clearAiTimer(matchId: string): void {
   const existing = aiTimers.get(matchId);
-  if (existing) clearTimeout(existing);
+  if (existing) clearTimeout(existing.timer);
   aiTimers.delete(matchId);
 }
 
@@ -551,51 +754,65 @@ export function clearMatchTimers(matchId: string): void {
   clearIdleTimer(matchId);
   clearAiTimer(matchId);
   clearVoteTimer(matchId);
-  pausedIdle.delete(matchId);
+  clearRuntimeRetry(matchId);
+  voteRetryAt.delete(matchId);
 }
 
 export function clearAllMatchTimers(): void {
-  for (const matchId of new Set([
-    ...idleTimers.keys(),
-    ...aiTimers.keys(),
-    ...voteTimers.keys(),
-    ...pausedIdle.keys(),
-  ])) {
-    clearMatchTimers(matchId);
-  }
+  for (const entry of idleTimers.values()) clearTimeout(entry.timer);
+  for (const entry of aiTimers.values()) clearTimeout(entry.timer);
+  for (const timer of voteTimers.values()) clearTimeout(timer);
+  for (const timer of runtimeRetryTimers.values()) clearTimeout(timer);
+  if (reconcileRetryTimer) clearTimeout(reconcileRetryTimer);
+  idleTimers.clear();
+  turnClocks.clear();
+  pausedIdle.clear();
+  aiTimers.clear();
+  voteTimers.clear();
+  runtimeRetryTimers.clear();
+  voteRetryAt.clear();
+  reconcileRetryTimer = null;
 }
 
 async function handleIdleTimeout(matchId: string, seatIndex: number): Promise<void> {
+  let released: LeaveResult = "ignored";
   try {
-    await withMatchLock(matchId, async () => {
+    released = await withMatchLock(matchId, async () => {
       const match = await loadMatch(matchId);
       if (!match || match.mode !== "online" || match.status !== "playing") {
         clearMatchTimers(matchId);
-        return;
+        return "ignored";
       }
       const open = await loadOpenVote(matchId);
       if (open) {
         pauseIdleTimer(matchId);
-        return;
+        return "ignored";
       }
       const live = await getLiveState(matchId);
-      if (getActorIndex(live.state) !== seatIndex) return;
+      if (getActorIndex(live.state) !== seatIndex) return "ignored";
       const seat = match.participants.find((participant) => participant.seatIndex === seatIndex);
-      if (!seat || !seat.isHuman || seat.isAi) return;
-      await releaseSeatToAiLocked(matchId, seatIndex, "idle");
+      if (!seat || !seat.isHuman || seat.isAi) return "ignored";
+      return releaseSeatToAiLocked(matchId, seatIndex, "idle");
     });
-  } finally {
-    void ensureRuntime(matchId);
+  } catch (err) {
+    console.error(`Idle timeout failed for ${matchId} seat ${seatIndex}`, err);
+    scheduleRuntimeRetry(matchId);
   }
+  await ensureRuntime(matchId);
+  if (released === "ai") await broadcastCurrentState(matchId);
 }
 
 function scheduleAiTurn(matchId: string, seatIndex: number, delayMs = aiTurnDelayMs()): void {
+  const existing = aiTimers.get(matchId);
+  if (existing && existing.seatIndex === seatIndex) return;
   clearAiTimer(matchId);
   const timer = setTimeout(() => {
+    const entry = aiTimers.get(matchId);
+    if (entry?.timer === timer) aiTimers.delete(matchId);
     void runAiTurn(matchId, seatIndex);
   }, delayMs);
   timer.unref?.();
-  aiTimers.set(matchId, timer);
+  aiTimers.set(matchId, { seatIndex, timer });
 }
 
 async function runAiTurn(matchId: string, seatIndex: number): Promise<void> {
@@ -637,6 +854,7 @@ async function runAiTurn(matchId: string, seatIndex: number): Promise<void> {
           legalActions: [],
           eventCount: result.eventCount,
           vote: null,
+          idleDeadlineAt: null,
         });
         if (result.finish) {
           broadcastMatchOver(matchId, {
@@ -646,14 +864,15 @@ async function runAiTurn(matchId: string, seatIndex: number): Promise<void> {
             endReason: result.finish.endReason,
           });
         }
-        clearMatchTimers(matchId);
         return;
       }
+      const runtime = await ensureRuntime(matchId, { aiDelayMs });
       broadcastMatchState(matchId, {
         state: redactStateForClient(result.state),
         legalActions: result.legalActions,
         eventCount: result.eventCount,
         vote: null,
+        idleDeadlineAt: runtime.idleDeadlineAt,
       });
     });
   } catch (err) {
@@ -678,28 +897,37 @@ async function runAiTurn(matchId: string, seatIndex: number): Promise<void> {
 
 function scheduleVoteExpiry(matchId: string, voteId: string, deadlineAt: Date): void {
   clearVoteTimer(matchId);
+  const retryAt = voteRetryAt.get(matchId) ?? 0;
+  const delay = Math.max(0, deadlineAt.getTime() - Date.now(), retryAt - Date.now());
   const timer = setTimeout(() => {
+    const existing = voteTimers.get(matchId);
+    if (existing === timer) voteTimers.delete(matchId);
     void expireVote(matchId, voteId);
-  }, Math.max(0, deadlineAt.getTime() - Date.now()));
+  }, delay);
   timer.unref?.();
   voteTimers.set(matchId, timer);
 }
 
 async function expireVote(matchId: string, voteId: string): Promise<void> {
+  let resolved: VoteView | null = null;
   try {
-    await withMatchLock(matchId, async () => {
+    resolved = await withMatchLock(matchId, async () => {
       const vote = await prisma.matchVote.findUnique({
         where: { id: voteId },
         include: { ballots: true },
       });
-      if (!vote || vote.resolvedAt) return;
+      if (!vote || vote.resolvedAt) return null;
       if (vote.deadlineAt.getTime() > Date.now()) {
         scheduleVoteExpiry(matchId, vote.id, vote.deadlineAt);
-        return;
+        return null;
       }
-      await resolveVoteLocked(matchId, vote);
+      return resolveVoteLocked(matchId, vote);
     });
-  } finally {
-    void ensureRuntime(matchId);
+  } catch (err) {
+    console.error(`End vote expiry failed for ${matchId}`, err);
+    voteRetryAt.set(matchId, Date.now() + runtimeRetryMs());
+    scheduleRuntimeRetry(matchId);
   }
+  await ensureRuntime(matchId);
+  if (resolved?.status === "failed") await broadcastCurrentState(matchId);
 }

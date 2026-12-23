@@ -20,4 +20,14 @@ describe("canAccessMatch", () => {
     expect(canAccessMatch(match, { guestId: "g2" })).toBe(false);
     expect(canAccessMatch(match, {})).toBe(false);
   });
+
+  it("still lets a replaced user read the match they played in", () => {
+    const replaced = {
+      participants: [
+        { userId: null, guestId: null, isHuman: false, replacedFromUserId: "u1" },
+      ],
+    };
+    expect(canAccessMatch(replaced, { userId: "u1" })).toBe(true);
+    expect(canAccessMatch(replaced, { userId: "u2" })).toBe(false);
+  });
 });

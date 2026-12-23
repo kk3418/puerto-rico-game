@@ -11,7 +11,7 @@ import {
 import { prisma } from "../db";
 import { HttpError } from "../errors";
 import type { SessionIdentity } from "../identity";
-import { finishMatch, type FinishResult } from "../matches/finish";
+import { finishMatchWithRetry, type FinishResult } from "../matches/finish";
 import { describeActionContext, isAction, replaySeatNames, replayStoredActions } from "../matches/replay";
 import { replayCache } from "../matches/replayCache";
 import { aiDelayAfterAction, aiTurnDelayMs } from "./aiDelay";
@@ -84,9 +84,17 @@ async function loadEntry(matchId: string): Promise<LiveEntry> {
   return { state: replayed.state, eventCount: actions.length };
 }
 
-function getLiveEntry(matchId: string): Promise<LiveEntry> {
+async function getLiveEntry(matchId: string): Promise<LiveEntry> {
   const existing = entries.get(matchId);
-  if (existing) return Promise.resolve(existing);
+  if (existing) {
+    // Another server instance (for example the old one during a deployment
+    // overlap) may have appended events. Never trust a cached state whose event
+    // count no longer matches the database.
+    const currentCount = await prisma.matchEvent.count({ where: { matchId } });
+    if (currentCount === existing.eventCount) return existing;
+    entries.delete(matchId);
+    replayCache.drop(matchId);
+  }
   const pending = pendingLoads.get(matchId);
   if (pending) return pending;
   const load = loadEntry(matchId).then(
@@ -128,6 +136,14 @@ export async function markLiveSeatAi(matchId: string, seatIndex: number): Promis
   const entry = await getLiveEntry(matchId);
   const player = entry.state.players[seatIndex];
   if (player) player.isHuman = false;
+  replayCache.drop(matchId);
+}
+
+/** Mark a seat back as human in the cached live state (the original player reclaimed it). */
+export async function markLiveSeatHuman(matchId: string, seatIndex: number): Promise<void> {
+  const entry = await getLiveEntry(matchId);
+  const player = entry.state.players[seatIndex];
+  if (player) player.isHuman = true;
   replayCache.drop(matchId);
 }
 
@@ -206,6 +222,7 @@ export async function applySeatActionLocked(input: {
     });
   } catch (err) {
     if (err && typeof err === "object" && "code" in err && err.code === "P2002") {
+      dropLiveMatch(input.matchId);
       throw new HttpError(409, "事件序號衝突，請重試", "EVENT_SEQ_CONFLICT");
     }
     throw err;
@@ -231,8 +248,13 @@ export async function applySeatActionLocked(input: {
     }),
   };
   if (nextState.gameOver) {
-    result.finish = await finishMatch(input.matchId);
-    dropLiveMatch(input.matchId);
+    try {
+      result.finish = await finishMatchWithRetry(input.matchId);
+      dropLiveMatch(input.matchId);
+    } catch (err) {
+      // Keep the cached gameOver state; ensureRuntime retries finalization.
+      console.error(`Could not finish online match ${input.matchId}`, err);
+    }
   }
   return result;
 }

@@ -1,6 +1,6 @@
 import { api } from "./client";
 import type { GameState } from "../engine";
-import type { CreateMatchInput, FinishResult, MatchEventInput, MatchLiveState, MatchSave, MatchSeatInfo, MatchSummary, OnlineVoteView, UserStats, VoteChoice } from "./types";
+import type { CreateMatchInput, FinishResult, MatchEventInput, MatchLiveState, MatchSave, MatchSeatInfo, MatchSummary, OnlineVoteView, ReclaimSeatResult, UserStats, VoteChoice } from "./types";
 
 export function createMatch(input: CreateMatchInput): Promise<MatchSummary> {
   return api<MatchSummary>("/matches", {
@@ -60,6 +60,10 @@ export function getMatchSave(id: string): Promise<MatchSave> {
 
 export function leaveMatch(id: string): Promise<{ result: "ai" | "abandoned" | "ignored" }> {
   return api(`/matches/${id}/leave`, { method: "POST" });
+}
+
+export function reclaimSeat(id: string): Promise<ReclaimSeatResult> {
+  return api(`/matches/${id}/reclaim`, { method: "POST" });
 }
 
 export function startEndVote(id: string): Promise<OnlineVoteView> {

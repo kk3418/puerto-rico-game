@@ -88,6 +88,25 @@
   align-items: start;
 }
 
+.turn-timer {
+  grid-column: 1 / -1;
+  order: -1;
+  margin: 0;
+  padding: 0.4rem 0.7rem;
+  border: 1px solid rgba(246, 227, 176, 0.35);
+  border-radius: 0.45rem;
+  background: rgba(9, 40, 45, 0.72);
+  color: var(--sand-light);
+  font-weight: 700;
+  text-align: center;
+}
+
+.turn-timer.is-warning {
+  border-color: #f2a65a;
+  background: rgba(126, 44, 20, 0.88);
+  color: #fff2d6;
+}
+
 .arena-players { min-width: 0; order: 1; }
 .arena-board { min-width: 0; order: 2; }
 
@@ -935,4 +954,8 @@ p.log {
   .market-row { grid-template-columns: 1fr; }
   .market-row-label { flex-direction: row; width: fit-content; }
   .market-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+
+@media (max-width: 480px) {
+  .brand-mini { display: none; }
 }

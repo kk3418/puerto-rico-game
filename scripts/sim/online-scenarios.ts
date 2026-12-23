@@ -581,7 +581,7 @@ const closeDuringVoteScenario = async (_makeCtx: () => Promise<Ctx>) => {
 };
 
 const initiatorClosesScenario = async (_makeCtx: () => Promise<Ctx>) => {
-  log("initiator closes page right after starting vote; oppose fails; cooldown; then finishes (3p)");
+  log("initiator closes page right after starting vote; oppose fails immediately; cooldown; then finishes (3p)");
   const ctx = await _makeCtx();
   let stage: "playing" | "voted" | "cooldown-wait" | "second-vote" = "playing";
   let failEventCount = 0;
@@ -592,9 +592,15 @@ const initiatorClosesScenario = async (_makeCtx: () => Promise<Ctx>) => {
       log("  seat 0 closes the page right after starting the vote");
       await h.closePage(0);
       const oppose = await h.castVote(1, "oppose");
-      check(oppose.status === 200, `seat 1 opposes (got ${oppose.status})`);
-      const approve = await h.castVote(2, "approve");
-      check(approve.status === 200 && approve.data?.status === "failed", `all voted -> early fail (got ${approve.status} ${JSON.stringify(approve.data)?.slice(0, 120)})`);
+      check(
+        oppose.status === 200 && oppose.data?.status === "failed",
+        `oppose immediately fails vote (got ${oppose.status} ${JSON.stringify(oppose.data)?.slice(0, 120)})`,
+      );
+      const late = await h.castVote(2, "approve");
+      check(
+        late.status === 409 && late.data?.code === "VOTE_NOT_OPEN",
+        `late approve rejected (got ${late.status} ${JSON.stringify(late.data)?.slice(0, 120)})`,
+      );
       failEventCount = c.eventCount;
       const blocked = await h.startVote(1);
       check(blocked.status === 409 && blocked.data?.code === "VOTE_REQUIRES_ACTION", `cooldown blocks new vote (got ${blocked.status} ${blocked.data?.code})`);

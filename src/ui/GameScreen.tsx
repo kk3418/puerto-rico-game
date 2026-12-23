@@ -2,13 +2,22 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import i18n from "../i18n";
 import { formatEndReason, formatLogEntry } from "../i18n/format";
-import { abandonMatch, castEndVote, finishMatch, getMatch, getMatchSeat, leaveMatch, startEndVote } from "../api/matches";
+import {
+  abandonMatch,
+  castEndVote,
+  finishMatch,
+  getEndVote,
+  getMatch,
+  getMatchSeat,
+  leaveMatch,
+  reclaimSeat,
+  startEndVote,
+} from "../api/matches";
 import { ApiError } from "../api/client";
 import { formatApiError } from "../api/errorMessage";
 import { clearLastMatchId } from "../api/auth";
 import { getGameSocket } from "../api/socket";
 import type {
-  MatchSummary,
   OnlineErrorPayload,
   OnlineOverPayload,
   OnlineSeatPayload,
@@ -37,7 +46,9 @@ import { PlayerBoard } from "./PlayerBoard";
 import { Dialog } from "./Dialog";
 import { LanguageSelect } from "./LanguageSelect";
 import { phasePrompt } from "./labels";
+import { scoresFromMatchSummary, sortScores } from "./matchScores";
 import { useMatchSync } from "./useMatchSync";
+import { mergeVote } from "./voteState";
 import { PLAYER_BOARD_PANEL_ID, PlayerSeats, seatTabOrder } from "./PlayerSeats";
 import "./GameScreen.css";
 
@@ -95,13 +106,17 @@ export function GameScreen({
   const [seatIndex, setSeatIndex] = useState<number | null>(null);
   const [serverLegal, setServerLegal] = useState<Action[]>([]);
   const [connected, setConnected] = useState(true);
-  const [onlineOver, setOnlineOver] = useState<"abandoned" | null>(null);
+  const [onlineOver, setOnlineOver] = useState<{ reason: string | null } | null>(null);
   const [vote, setVote] = useState<OnlineVoteView | null>(null);
   const [voteBusy, setVoteBusy] = useState(false);
   const [voteError, setVoteError] = useState<string | null>(null);
   const [seatNotice, setSeatNotice] = useState<string | null>(null);
   const [removed, setRemoved] = useState<"leave" | "idle" | "taken" | null>(null);
+  const [reclaimBusy, setReclaimBusy] = useState(false);
+  const [reclaimError, setReclaimError] = useState<string | null>(null);
+  const [idleDeadlineAt, setIdleDeadlineAt] = useState<string | null>(null);
   const [now, setNow] = useState(() => Date.now());
+  const voteOpen = online && vote?.status === "open";
   const seatIndexRef = useRef<number | null>(null);
   seatIndexRef.current = seatIndex;
   const { enqueue, flush, pending, syncError } = useMatchSync(matchId, nextSeq, playToken ?? "");
@@ -112,9 +127,18 @@ export function GameScreen({
   const recoverMissingMatch = useCallback(async () => {
     try {
       const seat = await getMatchSeat(matchId);
-      if (seat.status === "replaced") {
+      if (seat.status === "replaced" && seat.matchStatus === "playing") {
         setRemoved("taken");
         setVote(null);
+        setIdleDeadlineAt(null);
+        return;
+      }
+      if (seat.status === "replaced" && seat.matchStatus === "abandoned") {
+        clearLastMatchId();
+        setVote(null);
+        setIdleDeadlineAt(null);
+        setRemoved(null);
+        setOnlineOver({ reason: seat.abandonReason ?? null });
         return;
       }
       const match = await getMatch(matchId);
@@ -126,13 +150,17 @@ export function GameScreen({
           setVerified(match.verified);
           clearLastMatchId();
           setVote(null);
+          setIdleDeadlineAt(null);
+          setRemoved(null);
           return;
         }
       }
       if (match.status === "abandoned") {
         clearLastMatchId();
         setVote(null);
-        setOnlineOver("abandoned");
+        setIdleDeadlineAt(null);
+        setRemoved(null);
+        setOnlineOver({ reason: match.abandonReason ?? null });
         return;
       }
       setError(formatApiError(new ApiError(0, "", "MATCH_NOT_PLAYING")));
@@ -247,7 +275,10 @@ export function GameScreen({
       setState(payload.state);
       setServerLegal(payload.legalActions);
       if (payload.vote !== undefined) {
-        setVote((previous) => payload.vote ?? (previous && previous.status !== "open" ? previous : null));
+        setVote((previous) => mergeVote(previous, payload.vote ?? null));
+      }
+      if (payload.idleDeadlineAt !== undefined) {
+        setIdleDeadlineAt(payload.idleDeadlineAt ?? null);
       }
       if (typeof payload.seatIndex === "number") {
         setSeatIndex((prev) => prev ?? payload.seatIndex!);
@@ -255,13 +286,16 @@ export function GameScreen({
     }
     function onVote(payload: OnlineVotePayload) {
       if (payload.matchId !== matchId) return;
-      setVote(payload.vote);
+      setVote((previous) => mergeVote(previous, payload.vote));
       if (payload.vote.status === "open") setDialog(null);
     }
     function onSeat(payload: OnlineSeatPayload) {
       if (payload.matchId !== matchId) return;
       if (payload.seatIndex === seatIndexRef.current) {
         setRemoved(payload.reason);
+        setVote(null);
+        setIdleDeadlineAt(null);
+        setReclaimError(null);
         return;
       }
       setSeatNotice(
@@ -276,12 +310,14 @@ export function GameScreen({
       if (payload.matchId !== matchId) return;
       clearLastMatchId();
       setVote(null);
+      setIdleDeadlineAt(null);
+      setRemoved(null);
       if (payload.status === "finished" && payload.scores) {
-        setServerScores(payload.scores);
+        setServerScores(sortScores(payload.scores));
         setServerReason(payload.endReason ?? null);
         setVerified(true);
       } else {
-        setOnlineOver("abandoned");
+        setOnlineOver({ reason: payload.abandonReason ?? null });
       }
     }
     function onGameError(payload: OnlineErrorPayload) {
@@ -325,11 +361,18 @@ export function GameScreen({
   }, [online, seatIndex]);
 
   useEffect(() => {
-    if (vote?.status !== "open") return;
+    if (!voteOpen) return;
     setNow(Date.now());
     const timer = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(timer);
-  }, [vote?.id, vote?.status]);
+  }, [vote?.id, voteOpen]);
+
+  useEffect(() => {
+    if (!online || !idleDeadlineAt) return;
+    setNow(Date.now());
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [online, idleDeadlineAt]);
 
   const completeFinish = useCallback(async () => {
     if (online) throw new Error(i18n.t("matchEnded", { ns: "game" }));
@@ -460,7 +503,7 @@ export function GameScreen({
     setVoteError(null);
     try {
       const next = await startEndVote(matchId);
-      setVote(next);
+      setVote((previous) => mergeVote(previous, next));
       setDialog(null);
     } catch (err) {
       setVoteError(formatApiError(err, i18n.t("endVoteFailed", { ns: "game" })));
@@ -474,11 +517,40 @@ export function GameScreen({
     setVoteError(null);
     try {
       const next = await castEndVote(matchId, choice);
-      setVote(next);
+      setVote((previous) => mergeVote(previous, next));
     } catch (err) {
+      if (err instanceof ApiError && err.code === "VOTE_NOT_OPEN") {
+        try {
+          const latest = await getEndVote(matchId);
+          setVote((previous) => mergeVote(previous, latest.vote));
+        } catch {
+          // Keep the error below if the latest vote cannot be loaded either.
+        }
+      }
       setVoteError(formatApiError(err, i18n.t("endVoteFailed", { ns: "game" })));
     } finally {
       setVoteBusy(false);
+    }
+  }
+
+  async function onReclaimSeat() {
+    setReclaimBusy(true);
+    setReclaimError(null);
+    try {
+      await reclaimSeat(matchId);
+      setRemoved(null);
+      getGameSocket().emit("game:watch", { matchId });
+    } catch (err) {
+      if (
+        err instanceof ApiError &&
+        (err.code === "MATCH_NOT_PLAYING" || err.code === "SEAT_NOT_RECLAIMABLE")
+      ) {
+        await recoverMissingMatch();
+      } else {
+        setReclaimError(formatApiError(err, i18n.t("errors.SERVER_ERROR")));
+      }
+    } finally {
+      setReclaimBusy(false);
     }
   }
 
@@ -488,9 +560,19 @@ export function GameScreen({
         <Dialog
           title={t("removedTitle", { ns: "game" })}
           actions={
-            <button type="button" className="text-btn" onClick={onExit}>
-              {t("leave", { ns: "game" })}
-            </button>
+            <>
+              <button
+                type="button"
+                className="text-btn"
+                disabled={reclaimBusy}
+                onClick={() => void onReclaimSeat()}
+              >
+                {reclaimBusy ? t("reclaimingSeat", { ns: "game" }) : t("reclaimSeat", { ns: "game" })}
+              </button>
+              <button type="button" className="text-btn" onClick={onExit}>
+                {t("leave", { ns: "game" })}
+              </button>
+            </>
           }
         >
           <p>
@@ -500,12 +582,21 @@ export function GameScreen({
                 ? t("removedLeave", { ns: "game" })
                 : t("removedTaken", { ns: "game" })}
           </p>
+          {reclaimError && <p className="error">{reclaimError}</p>}
         </Dialog>
       </div>
     );
   }
 
-  if (onlineOver === "abandoned") {
+  if (onlineOver) {
+    const message =
+      onlineOver.reason === "lastHumanIdle"
+        ? t("matchAbandonedIdle", { ns: "game" })
+        : onlineOver.reason === "lastHumanLeave"
+          ? t("matchAbandonedLeave", { ns: "game" })
+          : onlineOver.reason === "notEnoughPlayers"
+            ? t("matchAbandonedNotEnough", { ns: "game" })
+            : t("errors.MATCH_ABANDONED");
     return (
       <div className="table">
         <Dialog
@@ -516,7 +607,7 @@ export function GameScreen({
             </button>
           }
         >
-          <p>{t("errors.MATCH_ABANDONED")}</p>
+          <p>{message}</p>
         </Dialog>
       </div>
     );
@@ -568,10 +659,15 @@ export function GameScreen({
 
   const legal = online ? serverLegal : getLegalActions(state);
   const currentTurnSeat = online ? getActorIndex(state) : turnSeat;
-  const voteOpen = online && vote?.status === "open";
   const humanTurn = online
     ? seatIndex !== null && currentTurnSeat === seatIndex && !state.gameOver && !voteOpen
     : awaitingHuman && !busy;
+  const idleDeadlineMs = idleDeadlineAt ? new Date(idleDeadlineAt).getTime() : null;
+  const idleSeconds =
+    online && humanTurn && !voteOpen && idleDeadlineMs !== null
+      ? Math.max(0, Math.ceil((idleDeadlineMs - now) / 1000))
+      : null;
+  const idleWarning = idleSeconds !== null && idleSeconds <= 30;
   const youIndex = online
     ? (seatIndex ?? 0)
     : Math.max(0, state.players.findIndex((p) => p.isHuman));
@@ -798,6 +894,15 @@ export function GameScreen({
       )}
 
       <main className="table-arena">
+        {idleSeconds !== null && (
+          <p
+            className={`turn-timer${idleWarning ? " is-warning" : ""}`}
+            role="timer"
+            aria-live={idleWarning ? "polite" : "off"}
+          >
+            {t(idleWarning ? "idleWarning" : "idleCountdown", { ns: "game", seconds: idleSeconds })}
+          </p>
+        )}
         <div className="arena-players">
           <PlayerSeats
             seats={seatTabOrder(youIndex, state.players.length).map((playerIndex) => ({
@@ -853,18 +958,6 @@ export function GameScreen({
       </main>
     </div>
   );
-}
-
-function scoresFromMatchSummary(match: MatchSummary): ScoreBreakdown[] | null {
-  const scores = match.participants
-    .filter((participant) => participant.scores !== null)
-    .map((participant) => ({
-      playerId: `p${participant.seatIndex}`,
-      name: participant.nickname,
-      ...participant.scores!,
-    }));
-  if (scores.length === 0) return null;
-  return scores.sort((a, b) => b.total - a.total);
 }
 
 function receivedForPlayer(state: GameState, playerIndex: number): number | undefined {

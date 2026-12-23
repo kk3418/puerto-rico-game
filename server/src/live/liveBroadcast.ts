@@ -20,9 +20,10 @@ export function broadcastMatchState(
     legalActions: Action[];
     eventCount: number;
     vote: VoteView | null;
+    idleDeadlineAt?: string | null;
   },
 ): void {
-  gameIo?.to(roomName(matchId)).emit("game:state", { matchId, ...payload });
+  gameIo?.to(roomName(matchId)).emit("game:state", { matchId, ...payload, idleDeadlineAt: payload.idleDeadlineAt ?? null });
 }
 
 export function broadcastVote(matchId: string, vote: VoteView): void {

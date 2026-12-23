@@ -42,6 +42,7 @@ export type MatchSummary = {
   seed: number | null;
   humanName: string;
   endReason: string | null;
+  abandonReason?: string | null;
   startedAt: string;
   endedAt: string | null;
   status: "lobby" | "playing" | "finished" | "abandoned";
@@ -68,6 +69,7 @@ export type MatchSeatInfo = {
   status: "seated" | "replaced";
   matchId: string;
   matchStatus: "lobby" | "playing" | "finished" | "abandoned";
+  abandonReason?: string | null;
   seat: {
     seatIndex: number;
     nickname: string;
@@ -106,6 +108,13 @@ export type MatchLiveState = MatchSummary & {
   legalActions?: Action[];
   seatIndex?: number;
   vote?: OnlineVoteView | null;
+  idleDeadlineAt?: string | null;
+};
+
+export type ReclaimSeatResult = {
+  matchId: string;
+  seatIndex: number;
+  playerCount: PlayerCount;
 };
 
 export type MatchSave = {
@@ -148,6 +157,7 @@ export type OnlineStatePayload = {
   eventCount: number;
   seatIndex?: number;
   vote?: OnlineVoteView | null;
+  idleDeadlineAt?: string | null;
 };
 
 export type OnlineVotePayload = {
@@ -167,6 +177,7 @@ export type OnlineOverPayload = {
   status: string;
   scores?: ScoreBreakdown[];
   endReason?: string | null;
+  abandonReason?: string | null;
 };
 
 export type OnlineErrorPayload = {
