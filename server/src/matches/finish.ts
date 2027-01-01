@@ -1,8 +1,8 @@
 import type { ScoreBreakdown } from "../../../src/engine";
-import { isPlayerCount } from "../../../src/engine";
+import { isPlayerCount, scoreGame } from "../../../src/engine";
 import { prisma } from "../db";
 import { HttpError } from "../errors";
-import { isAction, replayMatch, replaySeatNames } from "./replay";
+import { isAction, replayMatch, replaySeatNames, replayStoredActions } from "./replay";
 import { replayCache } from "./replayCache";
 import { refreshUserStats } from "./stats";
 
@@ -35,7 +35,41 @@ function scoreFields(score: {
   };
 }
 
-export async function finishMatch(matchId: string): Promise<FinishResult> {
+function byScore(a: ScoreBreakdown, b: ScoreBreakdown): number {
+  return b.total - a.total || b.goodsAndGold - a.goodsAndGold;
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * Retry `finishMatch` a few times for transient database failures. Validation
+ * errors (4xx) are returned immediately; gameplay state is never abandoned just
+ * because the final write failed once.
+ */
+export async function finishMatchWithRetry(
+  matchId: string,
+  options: { allowUnfinished?: boolean; endReason?: string } = {},
+  attempts = 3,
+): Promise<FinishResult> {
+  let lastError: unknown;
+  for (let attempt = 0; attempt < attempts; attempt++) {
+    try {
+      return await finishMatch(matchId, options);
+    } catch (err) {
+      lastError = err;
+      if (err instanceof HttpError && err.status < 500) throw err;
+      if (attempt < attempts - 1) await sleep(100 * 2 ** attempt);
+    }
+  }
+  throw lastError;
+}
+
+export async function finishMatch(
+  matchId: string,
+  options: { allowUnfinished?: boolean; endReason?: string } = {},
+): Promise<FinishResult> {
   const match = await prisma.match.findUnique({
     where: { id: matchId },
     include: { participants: { orderBy: { seatIndex: "asc" } }, _count: { select: { events: true } } },
@@ -65,7 +99,8 @@ export async function finishMatch(matchId: string): Promise<FinishResult> {
             total: p.total ?? 0,
             goodsAndGold: p.goodsAndGold ?? 0,
           }),
-        })),
+        }))
+        .sort(byScore),
     };
   }
 
@@ -96,17 +131,38 @@ export async function finishMatch(matchId: string): Promise<FinishResult> {
     throw new HttpError(400, "對局難度無效", "INVALID_DIFFICULTY");
   }
 
-  const replayed = replayMatch({
-    matchId: match.id,
-    playerCount: match.playerCount,
-    difficulty: match.difficulty,
-    seed: match.seed,
-    humanName: match.humanName,
-    actions,
-    seatNames: replaySeatNames(match),
-  });
-  if (!replayed.ok) {
-    throw new HttpError(400, replayed.message, "MATCH_REPLAY_FAILED");
+  let scores: ScoreBreakdown[];
+  let endReason: string | null;
+  if (options.allowUnfinished) {
+    const replayed = replayStoredActions({
+      matchId: match.id,
+      playerCount: match.playerCount,
+      difficulty: match.difficulty,
+      seed: match.seed,
+      humanName: match.humanName,
+      actions,
+      seatNames: replaySeatNames(match),
+    });
+    if (!replayed.ok) {
+      throw new HttpError(400, replayed.message, "MATCH_REPLAY_FAILED");
+    }
+    scores = scoreGame(replayed.state);
+    endReason = options.endReason ?? replayed.state.endReason;
+  } else {
+    const replayed = replayMatch({
+      matchId: match.id,
+      playerCount: match.playerCount,
+      difficulty: match.difficulty,
+      seed: match.seed,
+      humanName: match.humanName,
+      actions,
+      seatNames: replaySeatNames(match),
+    });
+    if (!replayed.ok) {
+      throw new HttpError(400, replayed.message, "MATCH_REPLAY_FAILED");
+    }
+    scores = replayed.scores;
+    endReason = options.endReason ?? replayed.state.endReason;
   }
 
   const now = new Date();
@@ -118,7 +174,7 @@ export async function finishMatch(matchId: string): Promise<FinishResult> {
         status: "finished",
         verified: true,
         endedAt: now,
-        endReason: replayed.state.endReason,
+        endReason,
       },
     });
     if (claimed.count === 0) {
@@ -126,7 +182,7 @@ export async function finishMatch(matchId: string): Promise<FinishResult> {
     }
 
     for (const participant of match.participants) {
-      const score = replayed.scores.find((s) => s.playerId === `p${participant.seatIndex}`);
+      const score = scores.find((s) => s.playerId === `p${participant.seatIndex}`);
       if (!score) continue;
       await tx.matchParticipant.update({
         where: { id: participant.id },
@@ -148,5 +204,5 @@ export async function finishMatch(matchId: string): Promise<FinishResult> {
 
   replayCache.drop(match.id);
 
-  return { scores: replayed.scores, endReason: replayed.state.endReason };
+  return { scores, endReason };
 }

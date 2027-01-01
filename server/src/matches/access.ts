@@ -5,13 +5,14 @@ export type MatchAccessRow = {
     userId: string | null;
     guestId: string | null;
     isHuman: boolean;
+    replacedFromUserId?: string | null;
   }>;
 };
 
 export function canAccessMatch(match: MatchAccessRow, identity: SessionIdentity): boolean {
   return match.participants.some(
     (p) =>
-      (identity.userId && p.userId === identity.userId) ||
+      (identity.userId && (p.userId === identity.userId || p.replacedFromUserId === identity.userId)) ||
       (identity.guestId && p.guestId === identity.guestId),
   );
 }
